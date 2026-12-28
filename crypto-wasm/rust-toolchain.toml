@@ -1,0 +1,6 @@
+# Pinned stable toolchain (no nightly). rustup reads this file automatically.
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

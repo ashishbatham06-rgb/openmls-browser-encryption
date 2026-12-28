@@ -1,0 +1,160 @@
+name: build-crypto-wasm
+
+on:
+  push:
+    paths:
+      - "crypto-wasm/**"
+      - ".github/workflows/build-crypto-wasm.yml"
+  pull_request:
+    paths:
+      - "crypto-wasm/**"
+      - ".github/workflows/build-crypto-wasm.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-crypto-wasm-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pinned tool versions. The Rust toolchain itself is pinned in
+  # crypto-wasm/rust-toolchain.toml (stable 1.99.1, no nightly).
+  WASM_PACK_VERSION: "0.15.2"
+  CARGO_AUDIT_VERSION: "0.22.2"
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: crypto-wasm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+          cargo --version
+          test "$(rustc --version | cut -d' ' -f2)" = "1.99.1"
+          mkdir -p logs
+
+      - name: Install pinned wasm-pack and cargo-audit
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/rustwasm/wasm-pack/releases/download/v${WASM_PACK_VERSION}/wasm-pack-v${WASM_PACK_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz --strip-components=1 -C "$HOME/.local/bin" "wasm-pack-v${WASM_PACK_VERSION}-x86_64-unknown-linux-musl/wasm-pack"
+          curl -fsSL "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv${CARGO_AUDIT_VERSION}/cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}.tgz" \
+            | tar -xz --strip-components=1 -C "$HOME/.local/bin" "cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}/cargo-audit"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/wasm-pack" --version
+          "$HOME/.local/bin/cargo-audit" --version
+
+      - name: Verify pinned crate versions (Cargo.lock)
+        run: |
+          set -euo pipefail
+          # --locked fails if Cargo.lock is missing or out of date.
+          cargo metadata --locked --format-version 1 > /dev/null
+          python3 ci/check-versions.py | tee logs/resolved-versions.txt
+
+      - name: "1. cargo fmt --check"
+        run: |
+          set -euo pipefail
+          cargo fmt --check 2>&1 | tee logs/cargo-fmt.log
+
+      - name: "2. cargo clippy --all-targets -- -D warnings"
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --all-targets -- -D warnings 2>&1 | tee logs/cargo-clippy.log
+          cargo clippy --locked --all-targets --target wasm32-unknown-unknown -- -D warnings 2>&1 | tee logs/cargo-clippy-wasm32.log
+
+      - name: "3. cargo test (native)"
+        run: |
+          set -euo pipefail
+          cargo test --locked 2>&1 | tee logs/cargo-test.log
+
+      - name: "4. wasm-pack test --headless --chrome"
+        run: |
+          set -euo pipefail
+          # Use the chromedriver that matches the runner's preinstalled Chrome.
+          if [ -n "${CHROMEWEBDRIVER:-}" ]; then export CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver"; fi
+          google-chrome --version || true
+          wasm-pack test --headless --chrome --locked 2>&1 | tee logs/wasm-pack-test-chrome.log
+
+      - name: "4b. wasm-pack test --headless --firefox (informational)"
+        # Not yet verified outside CI, so it must not block the build. Promote
+        # it to a required step once it has been green on this runner.
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          if [ -n "${GECKOWEBDRIVER:-}" ]; then export GECKODRIVER="$GECKOWEBDRIVER/geckodriver"; fi
+          firefox --version || true
+          wasm-pack test --headless --firefox --locked 2>&1 | tee logs/wasm-pack-test-firefox.log
+
+      - name: "5. cargo audit"
+        run: |
+          set -euo pipefail
+          # Fails on every RustSec advisory, including informational ones
+          # (unmaintained / unsound / yanked). The single documented exception:
+          #   RUSTSEC-2026-0173  proc-macro-error2 is unmaintained.
+          #   Compile-time proc-macro only, pulled in by the mandated
+          #   openmls_rust_crypto 0.7.0 -> hpke-rs -> libcrux chain. It is not
+          #   a vulnerability and no code of it ends up in the .wasm.
+          cargo audit --deny warnings --ignore RUSTSEC-2026-0173 2>&1 | tee logs/cargo-audit.log
+
+      - name: "6. wasm-pack build --target web --release --out-dir dist"
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          wasm-pack build --target web --release --out-dir dist -- --locked 2>&1 | tee logs/wasm-pack-build.log
+          # wasm-pack drops a catch-all .gitignore into the output directory.
+          rm -f dist/.gitignore
+          ls -la dist
+
+      - name: "7. SHA256SUMS.txt over crypto-wasm/dist/*"
+        run: |
+          set -euo pipefail
+          (cd dist && find . -type f ! -name SHA256SUMS.txt -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum) > SHA256SUMS.txt
+          test -s SHA256SUMS.txt
+          (cd dist && sha256sum --check --strict ../SHA256SUMS.txt)
+          cat SHA256SUMS.txt
+          {
+            echo "commit:      ${GITHUB_SHA}"
+            echo "rustc:       $(rustc --version)"
+            echo "cargo:       $(cargo --version)"
+            echo "wasm-pack:   $(wasm-pack --version)"
+            echo "cargo-audit: $(cargo-audit --version)"
+            echo "runner:      ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+          } | tee logs/build-environment.txt
+
+      - name: Upload dist
+        uses: actions/upload-artifact@v7
+        with:
+          name: crypto-wasm-dist
+          path: crypto-wasm/dist/
+          if-no-files-found: error
+
+      - name: Upload Cargo.lock and SHA256SUMS.txt
+        uses: actions/upload-artifact@v7
+        with:
+          name: crypto-wasm-lock-and-checksums
+          path: |
+            crypto-wasm/Cargo.lock
+            crypto-wasm/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Upload raw logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: crypto-wasm-logs
+          path: crypto-wasm/logs/
+          if-no-files-found: warn

@@ -1,0 +1,5 @@
+/target/
+/dist/
+/pkg/
+/logs/
+/SHA256SUMS.txt

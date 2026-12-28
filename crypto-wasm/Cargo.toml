@@ -1,0 +1,50 @@
+[package]
+name = "chatlyy-crypto-wasm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94.0"
+description = "Chatlyy Messenger end-to-end encryption engine: OpenMLS 0.10.0 (RFC 9420) compiled to WebAssembly."
+license = "UNLICENSED"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Every dependency is pinned to an exact version; Cargo.lock is committed.
+[dependencies]
+# `js` is the official OpenMLS browser feature: it pulls in `getrandom/wasm_js`
+# (crypto.getRandomValues) and `web-time`. The default synchronous storage mode
+# is used; the `async` feature is deliberately NOT enabled.
+openmls = { version = "=0.10.0", features = ["js"] }
+openmls_traits = "=0.7.0"
+openmls_rust_crypto = "=0.7.0"
+openmls_basic_credential = "=0.7.0"
+openmls_memory_storage = "=0.7.0"
+ed25519-dalek = "=3.0.0"
+sha2 = "=0.11.3"
+zeroize = "=1.9.2"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.131"
+js-sys = "=0.3.108"
+# The resolved getrandom is 0.4.x, whose browser backend is the `wasm_js`
+# feature. Declared directly so the backend never depends on feature
+# unification through another crate.
+getrandom = { version = "=0.4.4", features = ["wasm_js"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "=0.3.81"
+wasm-bindgen-futures = "=0.4.81"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+# Keep unwinding so that an unexpected panic inside a dependency cannot be
+# silently turned into undefined behaviour; overflow checks stay on.
+overflow-checks = true
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
